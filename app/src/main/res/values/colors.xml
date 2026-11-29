@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="brand_primary">#1A6B52</color>
+    <color name="brand_on_primary">#FFFFFF</color>
+    <color name="brand_primary_container">#A6F2D4</color>
+    <color name="brand_on_primary_container">#002116</color>
+    <color name="brand_surface">#F6FAF7</color>
+    <color name="brand_card">#FFFFFF</color>
+    <color name="brand_card_night">#1C211E</color>
+    <color name="brand_surface_night">#111412</color>
+    <color name="status_ok">#15803D</color>
+    <color name="status_warn">#B45309</color>
+    <color name="status_err">#B91C1C</color>
+</resources>

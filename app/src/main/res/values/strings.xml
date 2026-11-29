@@ -1,0 +1,63 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">状态栏性能监控</string>
+    <string name="xposed_description">在 HyperOS 3 平板状态栏实时显示 CPU 占用与内存占用（LSPosed API 102）</string>
+
+    <string name="title_diagnostics">模块运行诊断</string>
+    <string name="btn_refresh_status">刷新状态</string>
+    <string name="btn_request_scope">一键申请推荐作用域</string>
+    <string name="btn_restart_systemui">重启系统界面</string>
+    <string name="dialog_restart_systemui_title">重启系统界面？</string>
+    <string name="dialog_restart_systemui_message">仅会重启系统状态栏与桌面界面进程（com.android.systemui），屏幕会短暂黑屏约 1 秒后直接回到锁屏界面，不会重启整台设备。</string>
+    <string name="btn_confirm_restart">立即重启</string>
+    <string name="btn_cancel">取消</string>
+    <string name="status_checking">正在检测 LSPosed 与 SystemUI 状态…</string>
+
+    <string name="title_preview">状态栏实时预览</string>
+    <string name="preview_dark_label">深色壁纸 / 浅色文字</string>
+    <string name="preview_light_label">浅色界面 / 深色文字</string>
+
+    <string name="title_basic">基础开关</string>
+    <string name="label_master_switch">启用状态栏显示</string>
+    <string name="label_show_cpu">显示 CPU 占用</string>
+    <string name="label_show_ram">显示内存占用</string>
+
+    <string name="title_position">显示位置</string>
+    <string name="pos_right_beside_icons">右侧图标旁</string>
+    <string name="pos_far_right">最右侧</string>
+    <string name="pos_left_after_clock">左侧时钟旁</string>
+    <string name="label_speed_side">相对网速位置（仅“右侧图标旁”生效）</string>
+    <string name="speed_side_left">网速左侧</string>
+    <string name="speed_side_right">网速右侧</string>
+    <string name="hint_position">默认“右侧图标旁”直接挂载在原生网速图标槽位，与系统图标严丝合缝，并支持控制中心动效与锁屏 PIN 自动隐藏。</string>
+
+    <string name="title_format">排版与格式</string>
+    <string name="label_layout_mode">排版方式</string>
+    <string name="layout_two_line">双行紧凑</string>
+    <string name="layout_one_line">单行紧凑</string>
+
+    <string name="label_ram_format">内存格式</string>
+    <string name="ram_percent">百分比</string>
+    <string name="ram_used_total">已用 / 总量</string>
+    <string name="ram_available">剩余可用</string>
+
+    <string name="label_style">标签风格</string>
+    <string name="style_full">CPU / RAM</string>
+    <string name="style_short">C / M</string>
+
+    <string name="label_interval">刷新频率</string>
+    <string name="interval_500ms">0.5s</string>
+    <string name="interval_1000ms">1s</string>
+    <string name="interval_2000ms">2s</string>
+    <string name="interval_3000ms">3s</string>
+
+    <string name="title_typography">字体、行距与边距</string>
+    <string name="label_font_style">字体样式</string>
+    <string name="font_follow_speed">网速同款</string>
+    <string name="font_system">系统默认</string>
+    <string name="font_misans">MiSans</string>
+    <string name="font_mono">等宽</string>
+    <string name="label_bold_text">字体加粗</string>
+    <string name="btn_match_speed_style">一键匹配原生网速样式</string>
+    <string name="btn_reset_defaults">恢复默认设置</string>
+</resources>
