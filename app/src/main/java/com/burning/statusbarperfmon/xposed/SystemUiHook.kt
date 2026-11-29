@@ -20,6 +20,9 @@ import android.widget.TextView
 import com.burning.statusbarperfmon.model.PerfMonConfig
 import com.burning.statusbarperfmon.perf.PerfSnapshot
 import io.github.libxposed.api.XposedModule
+import java.lang.ref.WeakReference
+import java.lang.reflect.Field
+import java.lang.reflect.Method
 import java.util.Collections
 import java.util.WeakHashMap
 
@@ -38,29 +41,40 @@ object SystemUiHook {
     private const val STATUS_BAR_DEP_CLASS = "com.android.systemui.statusbar.phone.MiuiPhoneStatusBarViewDep"
     private const val COLLAPSED_FRAGMENT_CLASS = "com.android.systemui.statusbar.phone.MiuiCollapsedStatusBarFragment"
 
+    // Application-private View tag keys ((key >>> 24) >= 2 required by View.setTag)
+    private const val TAG_NSV_ATTACHMENT = 0x53425001
+    private const val TAG_STATUS_BAR_ATTACHMENT = 0x53425002
+
     private class NetworkSpeedAttachment(
-        val nsv: LinearLayout,
+        nsv: LinearLayout,
         val nativeContainer: View,
         val numberText: TextView,
         val perfView: PerfMonStatusView,
         val samplerListener: PerfSampler.Listener,
-    )
+    ) {
+        val nsvRef = WeakReference(nsv)
+    }
 
     private class StatusBarAttachment(
-        val statusBarView: View,
+        statusBarView: View,
         val perfView: PerfMonStatusView,
         var tintHandle: DarkTintBridge.Handle? = null,
         var activeAnchor: String = "none",
         var hiddenBySystem: Boolean = false,
+        var cachedSystemIconArea: WeakReference<View>? = null,
         val samplerListener: PerfSampler.Listener,
-    )
+    ) {
+        val statusBarRef = WeakReference(statusBarView)
+    }
 
     private val mainHandler = Handler(Looper.getMainLooper())
-    private val networkSpeedAttachments = Collections.synchronizedMap(WeakHashMap<View, NetworkSpeedAttachment>())
-    private val statusBarAttachments = Collections.synchronizedMap(WeakHashMap<View, StatusBarAttachment>())
+    private val trackedNetworkSpeedViews: MutableSet<View> =
+        Collections.synchronizedSet(Collections.newSetFromMap(WeakHashMap()))
+    private val trackedStatusBarViews: MutableSet<View> =
+        Collections.synchronizedSet(Collections.newSetFromMap(WeakHashMap()))
 
     @Volatile
-    private var currentConfig: PerfMonConfig = PerfMonConfig()
+    private var currentConfig: PerfMonConfig = PerfMonConfig.DEFAULT
 
     @Volatile
     private var sampler: PerfSampler? = null
@@ -73,6 +87,63 @@ object SystemUiHook {
 
     @Volatile
     private var remotePrefs: SharedPreferences? = null
+
+    // Pre-resolved NetworkSpeedView reflection handles
+    @Volatile
+    private var nsvBlockedField: Field? = null
+
+    @Volatile
+    private var nsvVisibleByControllerField: Field? = null
+
+    @Volatile
+    private var nsvVisibleStateField: Field? = null
+
+    @Volatile
+    private var nsvContainerField: Field? = null
+
+    @Volatile
+    private var nsvNumberTextField: Field? = null
+
+    @Volatile
+    private var nsvSetRemoveMethod: Method? = null
+
+    @Volatile
+    private var nsvUpdateVisibilityMethod: Method? = null
+
+    @Volatile
+    private var nsvUpdateNetworkSpeedMethod: Method? = null
+
+    // Pre-resolved PhoneStatusBarView / CollapsedStatusBarFragment reflection handles
+    @Volatile
+    private var sbUpdateCutoutLocationMethod: Method? = null
+
+    @Volatile
+    private var fragStatusBarField: Field? = null
+
+    // Cached SystemUI resource IDs
+    @Volatile
+    private var resIdsInitialized = false
+
+    @Volatile
+    private var idFullscreenNetworkSpeedView = 0
+
+    @Volatile
+    private var idSystemIconArea = 0
+
+    @Volatile
+    private var idSystemIcons = 0
+
+    @Volatile
+    private var idStatusBarContents = 0
+
+    @Volatile
+    private var idLeftContainer = 0
+
+    @Volatile
+    private var idPadClock = 0
+
+    @Volatile
+    private var idClock = 0
 
     private val remotePrefsListener = SharedPreferences.OnSharedPreferenceChangeListener { prefs, _ ->
         applyNewConfig(PerfMonConfig.fromSharedPreferences(prefs))
@@ -88,6 +159,26 @@ object SystemUiHook {
         hookCollapsedStatusBarFragment(module, classLoader)
     }
 
+    private fun ensureResIds(view: View) {
+        if (resIdsInitialized) return
+        val pkg = view.context.packageName
+        val res = view.resources
+        idFullscreenNetworkSpeedView = res.getIdentifier("fullscreen_network_speed_view", "id", pkg)
+        idSystemIconArea = res.getIdentifier("system_icon_area", "id", pkg)
+        idSystemIcons = res.getIdentifier("system_icons", "id", pkg)
+        idStatusBarContents = res.getIdentifier("status_bar_contents", "id", pkg)
+        idLeftContainer = res.getIdentifier("phone_status_bar_left_container", "id", pkg)
+        idPadClock = res.getIdentifier("pad_clock", "id", pkg)
+        idClock = res.getIdentifier("clock", "id", pkg)
+        resIdsInitialized = true
+    }
+
+    private fun getNetworkSpeedAttachment(view: View): NetworkSpeedAttachment? =
+        view.getTag(TAG_NSV_ATTACHMENT) as? NetworkSpeedAttachment
+
+    private fun getStatusBarAttachment(view: View): StatusBarAttachment? =
+        view.getTag(TAG_STATUS_BAR_ATTACHMENT) as? StatusBarAttachment
+
     private fun hookNetworkSpeedView(module: XposedModule, classLoader: ClassLoader) {
         val nsvClass = ReflectUtils.findClassOrNull(NETWORK_SPEED_VIEW_CLASS, classLoader)
         if (nsvClass == null) {
@@ -95,15 +186,30 @@ object SystemUiHook {
             return
         }
 
+        nsvBlockedField = ReflectUtils.findFieldOrNull(nsvClass, "mBlocked")
+        nsvVisibleByControllerField = ReflectUtils.findFieldOrNull(nsvClass, "mVisibleByController")
+        nsvVisibleStateField = ReflectUtils.findFieldOrNull(nsvClass, "mVisibleState")
+        nsvContainerField = ReflectUtils.findFieldOrNull(nsvClass, "mContainer")
+        nsvNumberTextField = ReflectUtils.findFieldOrNull(nsvClass, "mNetworkSpeedNumberText")
+
+        nsvSetRemoveMethod = ReflectUtils.findMethodOrNull(
+            nsvClass,
+            "setRemove",
+            Boolean::class.javaPrimitiveType!!,
+        )
+        nsvUpdateVisibilityMethod = ReflectUtils.findMethodOrNull(nsvClass, "updateVisibility")
+        nsvUpdateNetworkSpeedMethod = ReflectUtils.findMethodOrNull(nsvClass, "updateNetworkSpeed")
+
         ReflectUtils.findMethodOrNull(nsvClass, "onFinishInflate")?.let { method ->
             module.hook(method).intercept { chain ->
                 val result = chain.proceed()
                 val nsv = chain.thisObject as? LinearLayout ?: return@intercept result
                 try {
+                    ensureResIds(nsv)
                     if (!isEligibleNetworkSpeedView(nsv)) return@intercept result
                     ensureGlobals(nsv.context.applicationContext)
                     val att = getOrCreateNetworkSpeedAttachment(nsv) ?: return@intercept result
-                    applyNetworkSpeedAttachment(att)
+                    applyNetworkSpeedAttachment(nsv, att)
                     syncTintFromNetworkSpeed(att)
                 } catch (t: Throwable) {
                     module.log(Log.ERROR, TAG, "NetworkSpeedView.onFinishInflate error", t)
@@ -115,24 +221,26 @@ object SystemUiHook {
         ReflectUtils.findMethodOrNull(nsvClass, "isIconVisible")?.let { method ->
             module.hook(method).intercept { chain ->
                 val nsv = chain.thisObject as? View
-                if (nsv != null && networkSpeedAttachments.containsKey(nsv) && shouldShowInNetworkSpeed(nsv)) {
+                if (nsv != null && getNetworkSpeedAttachment(nsv) != null && shouldShowInNetworkSpeed(nsv)) {
                     return@intercept true
                 }
                 chain.proceed()
             }
         }
 
-        ReflectUtils.findMethodOrNull(nsvClass, "updateVisibility")?.let { method ->
+        nsvUpdateVisibilityMethod?.let { method ->
             module.hook(method).intercept { chain ->
                 val nsv = chain.thisObject as? View ?: return@intercept chain.proceed()
-                val att = networkSpeedAttachments[nsv] ?: return@intercept chain.proceed()
+                val att = getNetworkSpeedAttachment(nsv) ?: return@intercept chain.proceed()
                 if (!shouldShowInNetworkSpeed(nsv)) {
                     att.perfView.visibility = View.GONE
                     val stateHidden = getVisibleState(nsv) == 2
                     att.nativeContainer.visibility = if (stateHidden) View.INVISIBLE else View.VISIBLE
+                    updateSamplerState()
                     return@intercept chain.proceed()
                 }
-                applyActiveNetworkSpeedVisibility(att)
+                applyActiveNetworkSpeedVisibility(nsv, att)
+                updateSamplerState()
                 null
             }
         }
@@ -146,9 +254,10 @@ object SystemUiHook {
             module.hook(method).intercept { chain ->
                 val result = chain.proceed()
                 val nsv = chain.thisObject as? View ?: return@intercept result
-                val att = networkSpeedAttachments[nsv] ?: return@intercept result
+                val att = getNetworkSpeedAttachment(nsv) ?: return@intercept result
                 if (shouldShowInNetworkSpeed(nsv)) {
-                    applyStateVisibilityToChildren(att)
+                    applyStateVisibilityToChildren(nsv, att)
+                    updateSamplerState()
                 }
                 result
             }
@@ -157,7 +266,7 @@ object SystemUiHook {
         ReflectUtils.findMethodOrNull(nsvClass, "getNetworkSpeedWidth")?.let { method ->
             module.hook(method).intercept { chain ->
                 val nsv = chain.thisObject as? View ?: return@intercept chain.proceed()
-                val att = networkSpeedAttachments[nsv] ?: return@intercept chain.proceed()
+                val att = getNetworkSpeedAttachment(nsv) ?: return@intercept chain.proceed()
                 if (!shouldShowInNetworkSpeed(nsv)) {
                     return@intercept chain.proceed()
                 }
@@ -189,7 +298,7 @@ object SystemUiHook {
             module.hook(method).intercept { chain ->
                 val result = chain.proceed()
                 val nsv = chain.thisObject as? View ?: return@intercept result
-                val att = networkSpeedAttachments[nsv] ?: return@intercept result
+                val att = getNetworkSpeedAttachment(nsv) ?: return@intercept result
                 syncTintFromNetworkSpeed(att)
                 result
             }
@@ -205,7 +314,7 @@ object SystemUiHook {
             module.hook(method).intercept { chain ->
                 val result = chain.proceed()
                 val nsv = chain.thisObject as? View ?: return@intercept result
-                val att = networkSpeedAttachments[nsv] ?: return@intercept result
+                val att = getNetworkSpeedAttachment(nsv) ?: return@intercept result
                 syncTintFromNetworkSpeed(att)
                 result
             }
@@ -215,7 +324,7 @@ object SystemUiHook {
             module.hook(method).intercept { chain ->
                 val result = chain.proceed()
                 val nsv = chain.thisObject as? View ?: return@intercept result
-                val att = networkSpeedAttachments[nsv] ?: return@intercept result
+                val att = getNetworkSpeedAttachment(nsv) ?: return@intercept result
                 att.perfView.setReferenceTypeface(att.numberText.typeface)
                 att.perfView.applyConfig(currentConfig)
                 syncTintFromNetworkSpeed(att)
@@ -233,14 +342,17 @@ object SystemUiHook {
             return
         }
 
+        sbUpdateCutoutLocationMethod = ReflectUtils.findMethodOrNull(statusBarClass, "updateCutoutLocation")
+
         ReflectUtils.findMethodOrNull(statusBarClass, "onFinishInflate")?.let { method ->
             module.hook(method).intercept { chain ->
                 val result = chain.proceed()
                 val statusBarView = chain.thisObject as? View ?: return@intercept result
                 try {
+                    ensureResIds(statusBarView)
                     ensureGlobals(statusBarView.context.applicationContext)
                     val attachment = getOrCreateStatusBarAttachment(statusBarView)
-                    applyStatusBarPlacementAndStyle(attachment, triggerCutoutReset = false)
+                    applyStatusBarPlacementAndStyle(statusBarView, attachment, triggerCutoutReset = false)
                 } catch (t: Throwable) {
                     module.log(Log.ERROR, TAG, "onFinishInflate error", t)
                 }
@@ -256,7 +368,7 @@ object SystemUiHook {
                     val statusBarView = chain.thisObject as? View ?: return@intercept result
                     try {
                         val attachment = getOrCreateStatusBarAttachment(statusBarView)
-                        rebindTint(module, attachment, classLoader)
+                        rebindTint(module, statusBarView, attachment, classLoader)
                     } catch (t: Throwable) {
                         module.log(Log.ERROR, TAG, "setDependence error", t)
                     }
@@ -270,10 +382,11 @@ object SystemUiHook {
                 val result = chain.proceed()
                 val statusBarView = chain.thisObject as? View ?: return@intercept result
                 try {
+                    ensureResIds(statusBarView)
                     ensureGlobals(statusBarView.context.applicationContext)
                     val attachment = getOrCreateStatusBarAttachment(statusBarView)
-                    applyStatusBarPlacementAndStyle(attachment, triggerCutoutReset = false)
-                    rebindTint(module, attachment, classLoader)
+                    applyStatusBarPlacementAndStyle(statusBarView, attachment, triggerCutoutReset = false)
+                    rebindTint(module, statusBarView, attachment, classLoader)
                     sampler?.addListener(attachment.samplerListener)
                     updateSamplerState()
                 } catch (t: Throwable) {
@@ -287,7 +400,7 @@ object SystemUiHook {
             module.hook(method).intercept { chain ->
                 val result = chain.proceed()
                 val statusBarView = chain.thisObject as? View ?: return@intercept result
-                val attachment = statusBarAttachments[statusBarView] ?: return@intercept result
+                val attachment = getStatusBarAttachment(statusBarView) ?: return@intercept result
                 try {
                     attachment.tintHandle?.detach()
                     attachment.tintHandle = null
@@ -300,7 +413,7 @@ object SystemUiHook {
             }
         }
 
-        ReflectUtils.findMethodOrNull(statusBarClass, "updateCutoutLocation")?.let { method ->
+        sbUpdateCutoutLocationMethod?.let { method ->
             module.hook(method).intercept { chain ->
                 val result = chain.proceed()
                 val statusBarView = chain.thisObject as? View ?: return@intercept result
@@ -310,7 +423,8 @@ object SystemUiHook {
                     config.position == PerfMonConfig.Position.FAR_RIGHT
                 ) {
                     try {
-                        applyFarRightWeight(statusBarView)
+                        val attachment = getStatusBarAttachment(statusBarView)
+                        applyFarRightWeight(statusBarView, attachment)
                     } catch (t: Throwable) {
                         module.log(Log.ERROR, TAG, "updateCutoutLocation weight adjust error", t)
                     }
@@ -324,6 +438,7 @@ object SystemUiHook {
 
     private fun hookCollapsedStatusBarFragment(module: XposedModule, classLoader: ClassLoader) {
         val fragClass = ReflectUtils.findClassOrNull(COLLAPSED_FRAGMENT_CLASS, classLoader) ?: return
+        fragStatusBarField = ReflectUtils.findFieldOrNull(fragClass, "mStatusBar")
 
         ReflectUtils.findMethodOrNull(
             fragClass,
@@ -343,6 +458,7 @@ object SystemUiHook {
                 ) {
                     att.hiddenBySystem = visibility != View.VISIBLE
                     syncStatusBarAttachmentVisibility(att)
+                    updateSamplerState()
                 }
                 result
             }
@@ -364,6 +480,7 @@ object SystemUiHook {
                 ) {
                     att.hiddenBySystem = false
                     syncStatusBarAttachmentVisibility(att)
+                    updateSamplerState()
                 }
                 result
             }
@@ -376,12 +493,12 @@ object SystemUiHook {
         )?.let { method ->
             module.hook(method).intercept { chain ->
                 val result = chain.proceed()
-                val statusBar = ReflectUtils.getFieldValue(chain.thisObject, "mStatusBar") as? View
-                    ?: return@intercept result
-                val att = statusBarAttachments[statusBar] ?: return@intercept result
+                val statusBar = readStatusBarFromFragment(chain.thisObject) ?: return@intercept result
+                val att = getStatusBarAttachment(statusBar) ?: return@intercept result
                 if (currentConfig.position == PerfMonConfig.Position.LEFT_AFTER_CLOCK) {
                     att.hiddenBySystem = true
                     syncStatusBarAttachmentVisibility(att)
+                    updateSamplerState()
                 }
                 result
             }
@@ -394,33 +511,42 @@ object SystemUiHook {
         )?.let { method ->
             module.hook(method).intercept { chain ->
                 val result = chain.proceed()
-                val statusBar = ReflectUtils.getFieldValue(chain.thisObject, "mStatusBar") as? View
-                    ?: return@intercept result
-                val att = statusBarAttachments[statusBar] ?: return@intercept result
+                val statusBar = readStatusBarFromFragment(chain.thisObject) ?: return@intercept result
+                val att = getStatusBarAttachment(statusBar) ?: return@intercept result
                 if (currentConfig.position == PerfMonConfig.Position.LEFT_AFTER_CLOCK) {
                     att.hiddenBySystem = false
                     syncStatusBarAttachmentVisibility(att)
+                    updateSamplerState()
                 }
                 result
             }
         }
     }
 
+    private fun readStatusBarFromFragment(fragment: Any): View? {
+        val field = fragStatusBarField
+        if (field != null) {
+            return try {
+                field.get(fragment) as? View
+            } catch (_: Throwable) {
+                null
+            }
+        }
+        return ReflectUtils.getFieldValue(fragment, "mStatusBar") as? View
+    }
+
     private fun isSystemIconAreaOrParent(view: View): Boolean {
-        val pkg = view.context.packageName
-        val res = view.resources
-        val sysAreaId = res.getIdentifier("system_icon_area", "id", pkg)
-        val sysIconsId = res.getIdentifier("system_icons", "id", pkg)
-        val contentsId = res.getIdentifier("status_bar_contents", "id", pkg)
-        return (sysAreaId != 0 && view.id == sysAreaId) ||
-            (sysIconsId != 0 && view.id == sysIconsId) ||
-            (contentsId != 0 && view.id == contentsId)
+        ensureResIds(view)
+        val viewId = view.id
+        return (idSystemIconArea != 0 && viewId == idSystemIconArea) ||
+            (idSystemIcons != 0 && viewId == idSystemIcons) ||
+            (idStatusBarContents != 0 && viewId == idStatusBarContents)
     }
 
     private fun findStatusBarAttachmentForDescendant(view: View): StatusBarAttachment? {
         var current: View? = view
         while (current != null) {
-            val att = statusBarAttachments[current]
+            val att = getStatusBarAttachment(current)
             if (att != null) return att
             current = current.parent as? View
         }
@@ -428,22 +554,30 @@ object SystemUiHook {
     }
 
     private fun isEligibleNetworkSpeedView(view: View): Boolean {
-        val expectedId = view.resources.getIdentifier(
-            "fullscreen_network_speed_view",
-            "id",
-            view.context.packageName,
-        )
-        if (expectedId == 0 || view.id != expectedId) return false
-        val nativeContainer = ReflectUtils.getFieldValue(view, "mContainer") as? View
-        val numberText = ReflectUtils.getFieldValue(view, "mNetworkSpeedNumberText") as? TextView
+        ensureResIds(view)
+        if (idFullscreenNetworkSpeedView == 0 || view.id != idFullscreenNetworkSpeedView) return false
+        val nativeContainer = readFieldObject(view, nsvContainerField, "mContainer") as? View
+        val numberText = readFieldObject(view, nsvNumberTextField, "mNetworkSpeedNumberText") as? TextView
         return nativeContainer != null && numberText != null
     }
 
+    private fun readFieldObject(target: Any, cachedField: Field?, fallbackName: String): Any? {
+        if (cachedField != null) {
+            return try {
+                cachedField.get(target)
+            } catch (_: Throwable) {
+                null
+            }
+        }
+        return ReflectUtils.getFieldValue(target, fallbackName)
+    }
+
     private fun getOrCreateNetworkSpeedAttachment(nsv: LinearLayout): NetworkSpeedAttachment? {
-        synchronized(networkSpeedAttachments) {
-            networkSpeedAttachments[nsv]?.let { return it }
-            val nativeContainer = ReflectUtils.getFieldValue(nsv, "mContainer") as? View ?: return null
-            val numberText = ReflectUtils.getFieldValue(nsv, "mNetworkSpeedNumberText") as? TextView
+        getNetworkSpeedAttachment(nsv)?.let { return it }
+        synchronized(trackedNetworkSpeedViews) {
+            getNetworkSpeedAttachment(nsv)?.let { return it }
+            val nativeContainer = readFieldObject(nsv, nsvContainerField, "mContainer") as? View ?: return null
+            val numberText = readFieldObject(nsv, nsvNumberTextField, "mNetworkSpeedNumberText") as? TextView
                 ?: return null
 
             nsv.orientation = LinearLayout.HORIZONTAL
@@ -460,24 +594,33 @@ object SystemUiHook {
             }
             nsv.addView(perfView, 0, lp)
 
+            val nsvWeak = WeakReference(nsv)
+            val perfWeak = WeakReference(perfView)
             val attachment = NetworkSpeedAttachment(
                 nsv = nsv,
                 nativeContainer = nativeContainer,
                 numberText = numberText,
                 perfView = perfView,
                 samplerListener = PerfSampler.Listener { snapshot ->
-                    if (shouldShowInNetworkSpeed(nsv)) {
-                        perfView.updateMetrics(currentConfig, snapshot, manageVisibility = false)
+                    val targetNsv = nsvWeak.get() ?: return@Listener
+                    val targetPerf = perfWeak.get() ?: return@Listener
+                    if (shouldShowInNetworkSpeed(targetNsv)) {
+                        targetPerf.updateMetrics(currentConfig, snapshot, manageVisibility = false)
                     }
                 },
             )
-            networkSpeedAttachments[nsv] = attachment
+            nsv.setTag(TAG_NSV_ATTACHMENT, attachment)
+            trackedNetworkSpeedViews.add(nsv)
+
+            perfView.onAggregatedVisibilityChanged = {
+                updateSamplerState()
+            }
 
             nsv.addOnAttachStateChangeListener(object : View.OnAttachStateChangeListener {
                 override fun onViewAttachedToWindow(v: View) {
-                    ensureGlobals(nsv.context.applicationContext)
+                    ensureGlobals(v.context.applicationContext)
                     sampler?.addListener(attachment.samplerListener)
-                    applyNetworkSpeedAttachment(attachment)
+                    applyNetworkSpeedAttachment(nsv, attachment)
                     syncTintFromNetworkSpeed(attachment)
                     updateSamplerState()
                 }
@@ -505,43 +648,48 @@ object SystemUiHook {
     }
 
     private fun isBlocked(nsv: View): Boolean =
-        (ReflectUtils.getFieldValue(nsv, "mBlocked") as? Boolean) == true
+        ReflectUtils.getBooleanField(nsv, nsvBlockedField, "mBlocked")
 
     private fun isVisibleByController(nsv: View): Boolean =
-        (ReflectUtils.getFieldValue(nsv, "mVisibleByController") as? Boolean) == true
+        ReflectUtils.getBooleanField(nsv, nsvVisibleByControllerField, "mVisibleByController")
 
     private fun getVisibleState(nsv: View): Int =
-        (ReflectUtils.getFieldValue(nsv, "mVisibleState") as? Int) ?: 0
+        ReflectUtils.getIntField(nsv, nsvVisibleStateField, "mVisibleState", 0)
 
-    private fun applyNetworkSpeedAttachment(att: NetworkSpeedAttachment) {
+    private fun applyNetworkSpeedAttachment(nsv: LinearLayout, att: NetworkSpeedAttachment) {
         val config = currentConfig
-        ensureNetworkSpeedOrder(att, config.networkSpeedSide)
+        ensureNetworkSpeedOrder(nsv, att, config.networkSpeedSide)
         att.perfView.setReferenceTypeface(att.numberText.typeface)
         att.perfView.applyConfig(config)
         sampler?.getLastSnapshot()?.let { snap ->
             att.perfView.updateMetrics(config, snap, manageVisibility = false)
         }
 
-        if (shouldShowInNetworkSpeed(att.nsv)) {
-            applyActiveNetworkSpeedVisibility(att)
+        if (shouldShowInNetworkSpeed(nsv)) {
+            applyActiveNetworkSpeedVisibility(nsv, att)
         } else {
             att.perfView.visibility = View.GONE
-            val stateHidden = getVisibleState(att.nsv) == 2
+            val stateHidden = getVisibleState(nsv) == 2
             att.nativeContainer.visibility = if (stateHidden) View.INVISIBLE else View.VISIBLE
             try {
-                ReflectUtils.invokeMethod(att.nsv, "updateVisibility")
+                val method = nsvUpdateVisibilityMethod
+                if (method != null) {
+                    method.invoke(nsv)
+                } else {
+                    ReflectUtils.invokeMethod(nsv, "updateVisibility")
+                }
             } catch (_: Throwable) {
             }
         }
-        att.nsv.requestLayout()
-        (att.nsv.parent as? View)?.requestLayout()
+        nsv.requestLayout()
+        (nsv.parent as? View)?.requestLayout()
     }
 
     private fun ensureNetworkSpeedOrder(
+        nsv: LinearLayout,
         att: NetworkSpeedAttachment,
         side: PerfMonConfig.NetworkSpeedSide,
     ) {
-        val nsv = att.nsv
         val perfView = att.perfView
         val currentIdx = nsv.indexOfChild(perfView)
         val nativeIdx = nsv.indexOfChild(att.nativeContainer)
@@ -566,26 +714,36 @@ object SystemUiHook {
         nsv.addView(perfView, targetIdx, existingLp)
     }
 
-    private fun applyActiveNetworkSpeedVisibility(att: NetworkSpeedAttachment) {
+    private fun applyActiveNetworkSpeedVisibility(nsv: View, att: NetworkSpeedAttachment) {
         try {
-            ReflectUtils.invokeMethod(att.nsv, "setRemove", false)
+            val setRemove = nsvSetRemoveMethod
+            if (setRemove != null) {
+                setRemove.invoke(nsv, false)
+            } else {
+                ReflectUtils.invokeMethod(nsv, "setRemove", false)
+            }
         } catch (_: Throwable) {
         }
-        att.nsv.visibility = View.VISIBLE
-        applyStateVisibilityToChildren(att)
-        if (isVisibleByController(att.nsv)) {
+        nsv.visibility = View.VISIBLE
+        applyStateVisibilityToChildren(nsv, att)
+        if (isVisibleByController(nsv)) {
             try {
-                ReflectUtils.invokeMethod(att.nsv, "updateNetworkSpeed")
+                val updateSpeed = nsvUpdateNetworkSpeedMethod
+                if (updateSpeed != null) {
+                    updateSpeed.invoke(nsv)
+                } else {
+                    ReflectUtils.invokeMethod(nsv, "updateNetworkSpeed")
+                }
             } catch (_: Throwable) {
             }
         }
     }
 
-    private fun applyStateVisibilityToChildren(att: NetworkSpeedAttachment) {
-        val stateHidden = getVisibleState(att.nsv) == 2
+    private fun applyStateVisibilityToChildren(nsv: View, att: NetworkSpeedAttachment) {
+        val stateHidden = getVisibleState(nsv) == 2
         att.perfView.visibility = if (stateHidden) View.INVISIBLE else View.VISIBLE
         att.nativeContainer.visibility =
-            if (isVisibleByController(att.nsv) && !stateHidden) View.VISIBLE else View.GONE
+            if (isVisibleByController(nsv) && !stateHidden) View.VISIBLE else View.GONE
     }
 
     private fun syncTintFromNetworkSpeed(att: NetworkSpeedAttachment) {
@@ -608,7 +766,7 @@ object SystemUiHook {
             synchronized(this) {
                 if (sampler == null) {
                     sampler = PerfSampler(appContext).apply {
-                        updateInterval(currentConfig.refreshIntervalMs)
+                        updateConfig(currentConfig)
                         setActive(currentConfig.enabled)
                     }
                 }
@@ -625,12 +783,14 @@ object SystemUiHook {
                     appContext.registerReceiver(
                         object : BroadcastReceiver() {
                             override fun onReceive(context: Context?, intent: Intent?) {
+                                if (!isTrustedModuleBroadcast(intent)) return
                                 when (intent?.action) {
                                     PerfBridgeProtocol.ACTION_CONFIG_CHANGED -> {
                                         val next = if (intent.extras != null) {
                                             PerfMonConfig.fromBundle(intent.extras)
                                         } else {
-                                            remotePrefs?.let { PerfMonConfig.fromSharedPreferences(it) } ?: currentConfig
+                                            remotePrefs?.let { PerfMonConfig.fromSharedPreferences(it) }
+                                                ?: currentConfig
                                         }
                                         applyNewConfig(next)
                                     }
@@ -638,7 +798,7 @@ object SystemUiHook {
                                         sendStatusReply(appContext)
                                     }
                                     PerfBridgeProtocol.ACTION_RESTART_SYSTEMUI -> {
-                                        handleRestartSystemUi(intent)
+                                        handleRestartSystemUi()
                                     }
                                 }
                             }
@@ -652,80 +812,157 @@ object SystemUiHook {
         }
     }
 
+    private fun isTrustedModuleBroadcast(intent: Intent?): Boolean {
+        if (intent == null) return false
+        val token = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            intent.getParcelableExtra(PerfBridgeProtocol.EXTRA_CALLER_TOKEN, PendingIntent::class.java)
+        } else {
+            @Suppress("DEPRECATION")
+            intent.getParcelableExtra(PerfBridgeProtocol.EXTRA_CALLER_TOKEN)
+        }
+        return token?.creatorPackage == PerfBridgeProtocol.MODULE_PACKAGE
+    }
+
     private fun getOrCreateStatusBarAttachment(statusBarView: View): StatusBarAttachment {
-        synchronized(statusBarAttachments) {
-            statusBarAttachments[statusBarView]?.let { return it }
+        getStatusBarAttachment(statusBarView)?.let { return it }
+        synchronized(trackedStatusBarViews) {
+            getStatusBarAttachment(statusBarView)?.let { return it }
             val perfView = PerfMonStatusView(statusBarView.context)
+            val perfWeak = WeakReference(perfView)
             lateinit var attachment: StatusBarAttachment
             attachment = StatusBarAttachment(
                 statusBarView = statusBarView,
                 perfView = perfView,
                 samplerListener = PerfSampler.Listener { snapshot ->
+                    val targetPerf = perfWeak.get() ?: return@Listener
                     if (currentConfig.position != PerfMonConfig.Position.RIGHT_BESIDE_ICONS) {
-                        perfView.updateMetrics(currentConfig, snapshot, manageVisibility = false)
+                        targetPerf.updateMetrics(currentConfig, snapshot, manageVisibility = false)
                     }
                 },
             )
-            statusBarAttachments[statusBarView] = attachment
+            val attWeak = WeakReference(attachment)
+            perfView.onAggregatedVisibilityChanged = { visible ->
+                updateSamplerState()
+                if (visible) {
+                    attWeak.get()?.tintHandle?.syncIfNeeded()
+                }
+            }
+            statusBarView.setTag(TAG_STATUS_BAR_ATTACHMENT, attachment)
+            trackedStatusBarViews.add(statusBarView)
             return attachment
         }
     }
 
-    private fun rebindTint(module: XposedModule, attachment: StatusBarAttachment, classLoader: ClassLoader) {
+    private fun rebindTint(
+        module: XposedModule,
+        statusBarView: View,
+        attachment: StatusBarAttachment,
+        classLoader: ClassLoader,
+    ) {
         attachment.tintHandle?.detach()
         attachment.tintHandle = DarkTintBridge.attach(
             module,
-            attachment.statusBarView,
+            statusBarView,
             attachment.perfView,
             classLoader,
         )
     }
 
     private fun applyNewConfig(nextConfig: PerfMonConfig) {
-        currentConfig = nextConfig
-        mainHandler.post {
+        val sanitized = nextConfig.sanitized()
+        val applyBlock = Runnable {
+            val prev = currentConfig
+            if (sanitized == prev) return@Runnable
+            currentConfig = sanitized
+
             val activeSampler = sampler
-            activeSampler?.updateInterval(nextConfig.refreshIntervalMs)
+            activeSampler?.updateConfig(sanitized)
             updateSamplerState()
             val snapshot = activeSampler?.getLastSnapshot()
 
-            synchronized(networkSpeedAttachments) {
-                for (att in networkSpeedAttachments.values) {
-                    applyNetworkSpeedAttachment(att)
+            val affectsNetworkSpeed =
+                prev.position == PerfMonConfig.Position.RIGHT_BESIDE_ICONS ||
+                    sanitized.position == PerfMonConfig.Position.RIGHT_BESIDE_ICONS
+            if (affectsNetworkSpeed) {
+                val nsvList = synchronized(trackedNetworkSpeedViews) {
+                    trackedNetworkSpeedViews.toList()
+                }
+                for (nsv in nsvList) {
+                    val linear = nsv as? LinearLayout ?: continue
+                    val att = getNetworkSpeedAttachment(linear) ?: continue
+                    applyNetworkSpeedAttachment(linear, att)
                 }
             }
 
-            synchronized(statusBarAttachments) {
-                for (attachment in statusBarAttachments.values) {
-                    applyStatusBarPlacementAndStyle(attachment, triggerCutoutReset = true)
-                    if (snapshot != null && nextConfig.position != PerfMonConfig.Position.RIGHT_BESIDE_ICONS) {
-                        attachment.perfView.updateMetrics(nextConfig, snapshot, manageVisibility = false)
+            val affectsStatusBar =
+                prev.position != PerfMonConfig.Position.RIGHT_BESIDE_ICONS ||
+                    sanitized.position != PerfMonConfig.Position.RIGHT_BESIDE_ICONS
+            if (affectsStatusBar) {
+                val sbList = synchronized(trackedStatusBarViews) {
+                    trackedStatusBarViews.toList()
+                }
+                for (sbView in sbList) {
+                    val att = getStatusBarAttachment(sbView) ?: continue
+                    applyStatusBarPlacementAndStyle(sbView, att, triggerCutoutReset = true)
+                    if (snapshot != null && sanitized.position != PerfMonConfig.Position.RIGHT_BESIDE_ICONS) {
+                        att.perfView.updateMetrics(sanitized, snapshot, manageVisibility = false)
                     }
                 }
             }
-            activeSampler?.triggerImmediateSample()
+
+            val samplingConfigChanged =
+                prev.enabled != sanitized.enabled ||
+                    prev.showCpu != sanitized.showCpu ||
+                    prev.showRam != sanitized.showRam ||
+                    prev.refreshIntervalMs != sanitized.refreshIntervalMs
+            if (samplingConfigChanged && sanitized.enabled && (sanitized.showCpu || sanitized.showRam)) {
+                activeSampler?.triggerImmediateSample()
+            }
+        }
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            applyBlock.run()
+        } else {
+            mainHandler.post(applyBlock)
         }
     }
 
     private fun updateSamplerState() {
-        val hasAttachedStatusBar = synchronized(statusBarAttachments) {
-            statusBarAttachments.values.any { it.statusBarView.isAttachedToWindow }
+        val config = currentConfig
+        if (!config.enabled || (!config.showCpu && !config.showRam)) {
+            sampler?.setActive(false)
+            return
         }
-        val hasAttachedNetSpeed = synchronized(networkSpeedAttachments) {
-            networkSpeedAttachments.values.any { it.nsv.isAttachedToWindow }
+
+        val hasVisibleTarget = if (config.position == PerfMonConfig.Position.RIGHT_BESIDE_ICONS) {
+            val nsvList = synchronized(trackedNetworkSpeedViews) { trackedNetworkSpeedViews.toList() }
+            nsvList.any { nsv ->
+                val att = getNetworkSpeedAttachment(nsv)
+                att != null &&
+                    nsv.isAttachedToWindow &&
+                    !isBlocked(nsv) &&
+                    att.perfView.isAggregatedVisible
+            }
+        } else {
+            val sbList = synchronized(trackedStatusBarViews) { trackedStatusBarViews.toList() }
+            sbList.any { sb ->
+                val att = getStatusBarAttachment(sb)
+                att != null &&
+                    sb.isAttachedToWindow &&
+                    !att.hiddenBySystem &&
+                    att.perfView.isAggregatedVisible
+            }
         }
-        val shouldRun = currentConfig.enabled &&
-            (currentConfig.showCpu || currentConfig.showRam) &&
-            (hasAttachedStatusBar || hasAttachedNetSpeed)
-        sampler?.setActive(shouldRun)
+        sampler?.setActive(hasVisibleTarget)
     }
 
-    private fun applyStatusBarPlacementAndStyle(attachment: StatusBarAttachment, triggerCutoutReset: Boolean) {
+    private fun applyStatusBarPlacementAndStyle(
+        sbView: View,
+        attachment: StatusBarAttachment,
+        triggerCutoutReset: Boolean,
+    ) {
         val config = currentConfig
-        val sbView = attachment.statusBarView
         val perfView = attachment.perfView
-        val pkg = sbView.context.packageName
-        val res = sbView.resources
+        ensureResIds(sbView)
 
         perfView.applyConfig(config)
 
@@ -749,12 +986,12 @@ object SystemUiHook {
 
         when (config.position) {
             PerfMonConfig.Position.FAR_RIGHT -> {
-                if (placeAtFarRight(sbView, perfView, res, pkg)) {
+                if (placeAtFarRight(sbView, attachment, perfView)) {
                     attachment.activeAnchor = "far_right"
                 }
             }
             PerfMonConfig.Position.LEFT_AFTER_CLOCK -> {
-                if (placeAfterClock(sbView, perfView, res, pkg)) {
+                if (placeAfterClock(sbView, perfView)) {
                     attachment.activeAnchor = "left_after_clock"
                 }
             }
@@ -785,15 +1022,12 @@ object SystemUiHook {
 
     private fun placeAtFarRight(
         sbView: View,
+        attachment: StatusBarAttachment,
         perfView: PerfMonStatusView,
-        res: android.content.res.Resources,
-        pkg: String,
     ): Boolean {
-        val contentsId = res.getIdentifier("status_bar_contents", "id", pkg)
-        val systemIconAreaId = res.getIdentifier("system_icon_area", "id", pkg)
-        if (contentsId == 0 || systemIconAreaId == 0) return false
-        val contents = sbView.findViewById<ViewGroup>(contentsId) ?: return false
-        val systemIconArea = sbView.findViewById<View>(systemIconAreaId) ?: return false
+        if (idStatusBarContents == 0 || idSystemIconArea == 0) return false
+        val contents = sbView.findViewById<ViewGroup>(idStatusBarContents) ?: return false
+        val systemIconArea = getOrFindSystemIconArea(sbView, attachment) ?: return false
 
         val iconIdx = contents.indexOfChild(systemIconArea)
         val insertIndex = if (iconIdx >= 0) iconIdx + 1 else -1
@@ -805,15 +1039,26 @@ object SystemUiHook {
             gravity = Gravity.CENTER_VERTICAL
         }
         attachToParent(perfView, contents, insertIndex, desiredLp)
-        applyFarRightWeight(sbView)
+        applyFarRightWeight(sbView, attachment)
         return true
     }
 
-    private fun applyFarRightWeight(sbView: View) {
-        val pkg = sbView.context.packageName
-        val systemIconAreaId = sbView.resources.getIdentifier("system_icon_area", "id", pkg)
-        if (systemIconAreaId == 0) return
-        val systemIconArea = sbView.findViewById<View>(systemIconAreaId) ?: return
+    private fun getOrFindSystemIconArea(sbView: View, attachment: StatusBarAttachment?): View? {
+        val cached = attachment?.cachedSystemIconArea?.get()
+        if (cached != null && cached.isAttachedToWindow) {
+            return cached
+        }
+        ensureResIds(sbView)
+        if (idSystemIconArea == 0) return null
+        val found = sbView.findViewById<View>(idSystemIconArea) ?: return null
+        if (attachment != null) {
+            attachment.cachedSystemIconArea = WeakReference(found)
+        }
+        return found
+    }
+
+    private fun applyFarRightWeight(sbView: View, attachment: StatusBarAttachment?) {
+        val systemIconArea = getOrFindSystemIconArea(sbView, attachment) ?: return
         val lp = systemIconArea.layoutParams as? LinearLayout.LayoutParams ?: return
         if (lp.width != 0 || lp.weight != 1.0f) {
             lp.width = 0
@@ -824,7 +1069,12 @@ object SystemUiHook {
 
     private fun restoreCutoutLayout(sbView: View) {
         try {
-            ReflectUtils.invokeMethod(sbView, "updateCutoutLocation")
+            val method = sbUpdateCutoutLocationMethod
+            if (method != null) {
+                method.invoke(sbView)
+            } else {
+                ReflectUtils.invokeMethod(sbView, "updateCutoutLocation")
+            }
         } catch (_: Throwable) {
         }
     }
@@ -832,16 +1082,12 @@ object SystemUiHook {
     private fun placeAfterClock(
         sbView: View,
         perfView: PerfMonStatusView,
-        res: android.content.res.Resources,
-        pkg: String,
     ): Boolean {
-        val leftId = res.getIdentifier("phone_status_bar_left_container", "id", pkg)
-        if (leftId == 0) return false
-        val leftContainer = sbView.findViewById<ViewGroup>(leftId) ?: return false
+        if (idLeftContainer == 0) return false
+        val leftContainer = sbView.findViewById<ViewGroup>(idLeftContainer) ?: return false
 
         var anchorIndex = -1
-        for (anchorName in listOf("pad_clock", "clock")) {
-            val id = res.getIdentifier(anchorName, "id", pkg)
+        for (id in intArrayOf(idPadClock, idClock)) {
             if (id != 0) {
                 val anchor = leftContainer.findViewById<View>(id)
                 if (anchor != null && anchor !is ViewStub) {
@@ -893,11 +1139,13 @@ object SystemUiHook {
 
     private fun sendStatusReply(appContext: Context) {
         val snapshot: PerfSnapshot? = sampler?.getLastSnapshot()
-        val attachedStatusBars = synchronized(statusBarAttachments) {
-            statusBarAttachments.values.filter { it.statusBarView.isAttachedToWindow }
+        val attachedStatusBars = synchronized(trackedStatusBarViews) {
+            trackedStatusBarViews.mapNotNull { sb ->
+                if (!sb.isAttachedToWindow) null else getStatusBarAttachment(sb)
+            }
         }
-        val attachedNetSpeeds = synchronized(networkSpeedAttachments) {
-            networkSpeedAttachments.values.filter { it.nsv.isAttachedToWindow }
+        val attachedNetSpeeds = synchronized(trackedNetworkSpeedViews) {
+            trackedNetworkSpeedViews.filter { it.isAttachedToWindow }
         }
 
         val (anchor, count) = if (currentConfig.position == PerfMonConfig.Position.RIGHT_BESIDE_ICONS &&
@@ -927,16 +1175,7 @@ object SystemUiHook {
         }
     }
 
-    private fun handleRestartSystemUi(intent: Intent) {
-        val token = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            intent.getParcelableExtra(PerfBridgeProtocol.EXTRA_CALLER_TOKEN, PendingIntent::class.java)
-        } else {
-            @Suppress("DEPRECATION")
-            intent.getParcelableExtra(PerfBridgeProtocol.EXTRA_CALLER_TOKEN)
-        }
-        if (token?.creatorPackage != PerfBridgeProtocol.MODULE_PACKAGE) {
-            return
-        }
+    private fun handleRestartSystemUi() {
         mainHandler.postDelayed({ Process.killProcess(Process.myPid()) }, 120L)
     }
 }

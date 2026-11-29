@@ -4,6 +4,7 @@ import com.burning.statusbarperfmon.model.PerfMonConfig
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertSame
 import org.junit.Test
 
 class PerfFormatterTest {
@@ -103,5 +104,35 @@ class PerfFormatterTest {
 
         val availCfg = PerfMonConfig(ramFormat = PerfMonConfig.RamFormat.AVAILABLE_GB)
         assertEquals("00.0G", PerfFormatter.valueWidthTemplate(availCfg, isCpu = false))
+    }
+
+    @Test
+    fun formatCpuValue_reusesPreallocatedPercentStrings() {
+        for (pct in 0..100) {
+            val first = PerfFormatter.formatCpuValue(pct)
+            val second = PerfFormatter.formatCpuValue(pct)
+            assertEquals("$pct%", first)
+            assertSame(first, second)
+        }
+        assertEquals("--%", PerfFormatter.formatCpuValue(-1))
+        assertEquals("--%", PerfFormatter.formatCpuValue(101))
+    }
+
+    @Test
+    fun formatRamValue_gbFormattingEdgeCases() {
+        val usedTotalCfg = PerfMonConfig(ramFormat = PerfMonConfig.RamFormat.USED_TOTAL_GB)
+        val availCfg = PerfMonConfig(ramFormat = PerfMonConfig.RamFormat.AVAILABLE_GB)
+
+        assertEquals("--%", PerfFormatter.formatRamValue(usedTotalCfg, 0L, 0L))
+        assertEquals("--%", PerfFormatter.formatRamValue(availCfg, -1L, 0L))
+
+        val total16G = 16L * 1024L * 1024L
+        val availZero = 0L
+        assertEquals("16.0/16.0G", PerfFormatter.formatRamValue(usedTotalCfg, total16G, availZero))
+        assertEquals("0.0G", PerfFormatter.formatRamValue(availCfg, total16G, availZero))
+
+        // 11.96 GiB -> rounds to 12.0G
+        val kb1196 = (11.96 * 1024.0 * 1024.0).toLong()
+        assertEquals("12.0G", PerfFormatter.formatRamValue(availCfg, total16G, kb1196))
     }
 }

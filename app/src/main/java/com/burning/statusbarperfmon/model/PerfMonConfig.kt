@@ -136,6 +136,8 @@ data class PerfMonConfig(
         const val DEFAULT_TWO_LINE_SP = 8.5f
         const val DEFAULT_ONE_LINE_SP = 11.5f
 
+        val DEFAULT = PerfMonConfig()
+
         fun matchNetworkSpeedPreset(base: PerfMonConfig): PerfMonConfig = base.copy(
             layoutMode = LayoutMode.TWO_LINE,
             fontStyle = FontStyle.FOLLOW_SPEED,
@@ -146,8 +148,8 @@ data class PerfMonConfig(
         ).sanitized()
 
         fun fromBundle(bundle: Bundle?): PerfMonConfig {
-            if (bundle == null) return PerfMonConfig()
-            val defaults = PerfMonConfig()
+            if (bundle == null) return DEFAULT
+            val defaults = DEFAULT
             return PerfMonConfig(
                 enabled = bundle.getBoolean(KEY_ENABLED, defaults.enabled),
                 showCpu = bundle.getBoolean(KEY_SHOW_CPU, defaults.showCpu),
@@ -167,7 +169,7 @@ data class PerfMonConfig(
         }
 
         fun fromSharedPreferences(prefs: SharedPreferences): PerfMonConfig {
-            val defaults = PerfMonConfig()
+            val defaults = DEFAULT
             return PerfMonConfig(
                 enabled = prefs.getBoolean(KEY_ENABLED, defaults.enabled),
                 showCpu = prefs.getBoolean(KEY_SHOW_CPU, defaults.showCpu),

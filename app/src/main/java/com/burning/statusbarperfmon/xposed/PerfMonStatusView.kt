@@ -1,13 +1,13 @@
 package com.burning.statusbarperfmon.xposed
 
 import android.content.Context
+import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.Paint
 import android.graphics.Typeface
+import android.text.TextPaint
 import android.util.TypedValue
-import android.view.Gravity
 import android.view.View
-import android.widget.LinearLayout
-import android.widget.TextView
 import com.burning.statusbarperfmon.model.PerfMonConfig
 import com.burning.statusbarperfmon.perf.PerfFormatter
 import com.burning.statusbarperfmon.perf.PerfSnapshot
@@ -16,66 +16,58 @@ import kotlin.math.max
 import kotlin.math.roundToInt
 
 /**
- * Lightweight status bar view rendering CPU and RAM usage with fixed label/value column widths
- * so labels, digits, and unit/percent signs never shift horizontally as numbers change.
+ * Single-view Canvas renderer for status bar CPU and RAM metrics.
+ * Precomputes fixed label/value column widths so numbers never shift horizontally and metric
+ * updates only trigger invalidate() without bubbling requestLayout() up the status bar tree.
  */
-class PerfMonStatusView(context: Context) : LinearLayout(context) {
+class PerfMonStatusView(context: Context) : View(context) {
 
-    private val cpuSlot: LinearLayout
-    private val cpuLabelView: TextView
-    private val cpuValueView: TextView
-
-    private val ramSlot: LinearLayout
-    private val ramLabelView: TextView
-    private val ramValueView: TextView
+    private val textPaint = TextPaint(Paint.ANTI_ALIAS_FLAG or Paint.SUBPIXEL_TEXT_FLAG).apply {
+        fontFeatureSettings = "tnum"
+        color = Color.WHITE
+    }
+    private val fontMetricsInt = Paint.FontMetricsInt()
 
     private var currentTintColor: Int = Color.WHITE
     private var referenceTypeface: Typeface? = null
 
+    private var lastAppliedConfig: PerfMonConfig? = null
+    private var lastAppliedRefTypeface: Typeface? = null
+    private var lastDensity: Float = -1f
+    private var lastFontScale: Float = -1f
+    private var lastHPaddingPx: Int = -1
+    private var lastDesiredWidth: Int = -1
+    private var lastDesiredHeight: Int = -1
+
+    private var showCpu: Boolean = false
+    private var showRam: Boolean = false
+    private var twoLineActive: Boolean = false
+
+    private var cpuLabelW: Int = 0
+    private var cpuValW: Int = 0
+    private var ramLabelW: Int = 0
+    private var ramValW: Int = 0
+    private var valueGapPx: Int = 0
+    private var itemGapPx: Int = 0
+    private var lineSpacingPx: Int = 0
+    private var lineHeight: Int = 0
+    private var baselineOffset: Float = 0f
+    private var contentWidth: Int = 0
+    private var contentHeight: Int = 0
+
+    private var cpuLabelText: String? = null
+    private var cpuValueText: String? = null
+    private var ramLabelText: String? = null
+    private var ramValueText: String? = null
+
+    var isAggregatedVisible: Boolean = false
+        private set
+
+    var onAggregatedVisibilityChanged: ((Boolean) -> Unit)? = null
+
     init {
-        orientation = VERTICAL
-        gravity = Gravity.CENTER_VERTICAL or Gravity.START
-        clipChildren = false
-        clipToPadding = false
-        importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
-
-        cpuLabelView = createColumnTextView(Gravity.START or Gravity.CENTER_VERTICAL)
-        cpuValueView = createColumnTextView(Gravity.END or Gravity.CENTER_VERTICAL)
-        cpuSlot = createMetricRow(cpuLabelView, cpuValueView)
-
-        ramLabelView = createColumnTextView(Gravity.START or Gravity.CENTER_VERTICAL)
-        ramValueView = createColumnTextView(Gravity.END or Gravity.CENTER_VERTICAL)
-        ramSlot = createMetricRow(ramLabelView, ramValueView)
-
-        addView(cpuSlot, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT))
-        addView(ramSlot, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT))
-    }
-
-    private fun createMetricRow(labelView: TextView, valueView: TextView): LinearLayout {
-        return LinearLayout(context).apply {
-            orientation = HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            clipChildren = false
-            clipToPadding = false
-            addView(labelView, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT))
-            addView(
-                valueView,
-                LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT).apply {
-                    marginStart = dpToPx(2f)
-                },
-            )
-        }
-    }
-
-    private fun createColumnTextView(textGravity: Int): TextView = TextView(context).apply {
-        maxLines = 1
-        isSingleLine = true
-        includeFontPadding = false
-        isFallbackLineSpacing = false
-        fontFeatureSettings = "tnum"
-        textAlignment = TEXT_ALIGNMENT_GRAVITY
-        gravity = textGravity
-        setTextColor(currentTintColor)
+        importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_NO
+        setWillNotDraw(false)
     }
 
     fun setReferenceTypeface(typeface: Typeface?) {
@@ -84,69 +76,104 @@ class PerfMonStatusView(context: Context) : LinearLayout(context) {
 
     fun applyConfig(config: PerfMonConfig) {
         val visible = config.enabled && (config.showCpu || config.showRam)
-        visibility = if (visible) View.VISIBLE else View.GONE
-
-        val hPadPx = dpToPx(config.horizontalPaddingDp.toFloat())
-        setPaddingRelative(hPadPx, 0, hPadPx, 0)
-
-        val typeface = resolveTypeface(config)
-
-        val allViews = listOf(cpuLabelView, cpuValueView, ramLabelView, ramValueView)
-        for (tv in allViews) {
-            tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, config.textSizeSp)
-            tv.typeface = typeface
+        val targetVis = if (visible) VISIBLE else GONE
+        if (visibility != targetVis) {
+            visibility = targetVis
         }
 
-        val twoLineActive = config.layoutMode == PerfMonConfig.LayoutMode.TWO_LINE &&
-            config.showCpu &&
-            config.showRam
+        val dm = resources.displayMetrics
+        val configFontScale = resources.configuration.fontScale
+        if (config == lastAppliedConfig &&
+            referenceTypeface === lastAppliedRefTypeface &&
+            dm.density == lastDensity &&
+            configFontScale == lastFontScale
+        ) {
+            return
+        }
 
-        orientation = if (twoLineActive) VERTICAL else HORIZONTAL
-        gravity = if (twoLineActive) Gravity.CENTER_VERTICAL or Gravity.START else Gravity.CENTER_VERTICAL
+        lastAppliedConfig = config
+        lastAppliedRefTypeface = referenceTypeface
+        lastDensity = dm.density
+        lastFontScale = configFontScale
 
-        cpuSlot.visibility = if (config.showCpu) View.VISIBLE else View.GONE
-        ramSlot.visibility = if (config.showRam) View.VISIBLE else View.GONE
+        val hPadPx = dpToPx(config.horizontalPaddingDp.toFloat())
+        val paddingChanged = hPadPx != lastHPaddingPx
+        if (paddingChanged) {
+            lastHPaddingPx = hPadPx
+            setPaddingRelative(hPadPx, 0, hPadPx, 0)
+        }
+
+        textPaint.density = dm.density
+        textPaint.textSize = TypedValue.applyDimension(
+            TypedValue.COMPLEX_UNIT_SP,
+            config.textSizeSp,
+            dm,
+        )
+        textPaint.typeface = resolveTypeface(config)
+        textPaint.getFontMetricsInt(fontMetricsInt)
+        lineHeight = max(1, fontMetricsInt.descent - fontMetricsInt.ascent)
+        baselineOffset = -fontMetricsInt.ascent.toFloat()
+
+        showCpu = config.showCpu
+        showRam = config.showRam
+        twoLineActive = config.layoutMode == PerfMonConfig.LayoutMode.TWO_LINE && showCpu && showRam
+
+        valueGapPx = dpToPx(2f)
+        itemGapPx = dpToPx(6f)
+        lineSpacingPx = dpToPx(config.lineSpacingDp)
 
         val cpuLabel = PerfFormatter.labelForCpu(config)
         val ramLabel = PerfFormatter.labelForRam(config)
-        val cpuLabelW = measureTextWidth(cpuLabelView, cpuLabel)
-        val ramLabelW = measureTextWidth(ramLabelView, ramLabel)
+        val measuredCpuLabelW = measureTextWidth(cpuLabel)
+        val measuredRamLabelW = measureTextWidth(ramLabel)
 
         val cpuTemplate = PerfFormatter.valueWidthTemplate(config, isCpu = true)
         val ramTemplate = PerfFormatter.valueWidthTemplate(config, isCpu = false)
-        val cpuValW = max(measureTextWidth(cpuValueView, cpuTemplate), measureTextWidth(cpuValueView, "--%"))
-        val ramValW = max(measureTextWidth(ramValueView, ramTemplate), measureTextWidth(ramValueView, "--%"))
-
-        val gapPx = dpToPx(2f)
-        setValueGap(cpuValueView, gapPx)
-        setValueGap(ramValueView, gapPx)
+        val measuredCpuValW = max(measureTextWidth(cpuTemplate), measureTextWidth("--%"))
+        val measuredRamValW = max(measureTextWidth(ramTemplate), measureTextWidth("--%"))
 
         if (twoLineActive) {
-            val sharedLabelW = max(cpuLabelW, ramLabelW)
-            val sharedValW = max(cpuValW, ramValW)
-            setFixedWidth(cpuLabelView, sharedLabelW)
-            setFixedWidth(ramLabelView, sharedLabelW)
-            setFixedWidth(cpuValueView, sharedValW)
-            setFixedWidth(ramValueView, sharedValW)
+            val sharedLabelW = max(measuredCpuLabelW, measuredRamLabelW)
+            val sharedValW = max(measuredCpuValW, measuredRamValW)
+            cpuLabelW = sharedLabelW
+            ramLabelW = sharedLabelW
+            cpuValW = sharedValW
+            ramValW = sharedValW
+            contentWidth = sharedLabelW + valueGapPx + sharedValW
+            contentHeight = max(lineHeight, lineHeight * 2 + lineSpacingPx)
         } else {
-            setFixedWidth(cpuLabelView, cpuLabelW)
-            setFixedWidth(cpuValueView, cpuValW)
-            setFixedWidth(ramLabelView, ramLabelW)
-            setFixedWidth(ramValueView, ramValW)
+            cpuLabelW = measuredCpuLabelW
+            cpuValW = measuredCpuValW
+            ramLabelW = measuredRamLabelW
+            ramValW = measuredRamValW
+
+            var totalW = 0
+            if (showCpu) {
+                totalW += cpuLabelW + valueGapPx + cpuValW
+            }
+            if (showCpu && showRam) {
+                totalW += itemGapPx
+            }
+            if (showRam) {
+                totalW += ramLabelW + valueGapPx + ramValW
+            }
+            contentWidth = totalW
+            contentHeight = if (showCpu || showRam) lineHeight else 0
         }
 
-        val ramSlotLp = ramSlot.layoutParams as LayoutParams
-        ramSlotLp.topMargin = if (twoLineActive) dpToPx(config.lineSpacingDp) else 0
-        ramSlotLp.marginStart = if (!twoLineActive && config.showCpu && config.showRam) dpToPx(6f) else 0
-        ramSlot.layoutParams = ramSlotLp
+        cpuLabelText = if (showCpu) cpuLabel else null
+        ramLabelText = if (showRam) ramLabel else null
+        if (!showCpu) cpuValueText = null
+        if (!showRam) ramValueText = null
 
-        if (cpuLabelView.text?.toString() != cpuLabel) {
-            cpuLabelView.text = cpuLabel
+        val desiredW = hPadPx * 2 + contentWidth
+        val desiredH = contentHeight
+        if (paddingChanged || desiredW != lastDesiredWidth || desiredH != lastDesiredHeight) {
+            lastDesiredWidth = desiredW
+            lastDesiredHeight = desiredH
+            requestLayout()
         }
-        if (ramLabelView.text?.toString() != ramLabel) {
-            ramLabelView.text = ramLabel
-        }
-        requestLayout()
+        invalidate()
     }
 
     private fun resolveTypeface(config: PerfMonConfig): Typeface {
@@ -172,68 +199,177 @@ class PerfMonStatusView(context: Context) : LinearLayout(context) {
         manageVisibility: Boolean = true,
     ) {
         if (!config.enabled || (!config.showCpu && !config.showRam)) {
-            if (manageVisibility) {
-                visibility = View.GONE
+            if (manageVisibility && visibility != GONE) {
+                visibility = GONE
             }
             return
         }
-        val parts = PerfFormatter.formatParts(config, snapshot)
-        if (parts.cpu != null) {
-            if (cpuSlot.visibility != View.VISIBLE) cpuSlot.visibility = View.VISIBLE
-            if (cpuLabelView.text?.toString() != parts.cpu.label) {
-                cpuLabelView.text = parts.cpu.label
+
+        var changed = false
+
+        if (config.showCpu) {
+            val nextLabel = PerfFormatter.labelForCpu(config)
+            val nextVal = PerfFormatter.formatCpuValue(snapshot.cpuPercent)
+            if (cpuLabelText != nextLabel) {
+                cpuLabelText = nextLabel
+                changed = true
             }
-            if (cpuValueView.text?.toString() != parts.cpu.value) {
-                cpuValueView.text = parts.cpu.value
+            if (cpuValueText != nextVal) {
+                cpuValueText = nextVal
+                changed = true
             }
-        } else if (cpuSlot.visibility != View.GONE) {
-            cpuSlot.visibility = View.GONE
+        } else if (cpuLabelText != null || cpuValueText != null) {
+            cpuLabelText = null
+            cpuValueText = null
+            changed = true
         }
 
-        if (parts.ram != null) {
-            if (ramSlot.visibility != View.VISIBLE) ramSlot.visibility = View.VISIBLE
-            if (ramLabelView.text?.toString() != parts.ram.label) {
-                ramLabelView.text = parts.ram.label
+        if (config.showRam) {
+            val nextLabel = PerfFormatter.labelForRam(config)
+            val nextVal = PerfFormatter.formatRamValue(config, snapshot.memTotalKb, snapshot.memAvailKb)
+            if (ramLabelText != nextLabel) {
+                ramLabelText = nextLabel
+                changed = true
             }
-            if (ramValueView.text?.toString() != parts.ram.value) {
-                ramValueView.text = parts.ram.value
+            if (ramValueText != nextVal) {
+                ramValueText = nextVal
+                changed = true
             }
-        } else if (ramSlot.visibility != View.GONE) {
-            ramSlot.visibility = View.GONE
+        } else if (ramLabelText != null || ramValueText != null) {
+            ramLabelText = null
+            ramValueText = null
+            changed = true
         }
 
-        if (manageVisibility && visibility != View.VISIBLE) {
-            visibility = View.VISIBLE
+        if (manageVisibility && visibility != VISIBLE) {
+            visibility = VISIBLE
+        }
+
+        if (changed) {
+            invalidate()
         }
     }
 
     fun applyTintColor(color: Int) {
         if (currentTintColor == color) return
         currentTintColor = color
-        cpuLabelView.setTextColor(color)
-        cpuValueView.setTextColor(color)
-        ramLabelView.setTextColor(color)
-        ramValueView.setTextColor(color)
+        textPaint.color = color
+        invalidate()
     }
 
-    private fun setValueGap(valueView: TextView, gapPx: Int) {
-        val lp = valueView.layoutParams as LayoutParams
-        if (lp.marginStart != gapPx) {
-            lp.marginStart = gapPx
-            valueView.layoutParams = lp
+    override fun onVisibilityAggregated(isVisible: Boolean) {
+        super.onVisibilityAggregated(isVisible)
+        updateAggregatedVisibility(isVisible && isAttachedToWindow)
+    }
+
+    override fun onAttachedToWindow() {
+        super.onAttachedToWindow()
+        updateAggregatedVisibility(visibility == VISIBLE && isShown)
+    }
+
+    override fun onDetachedFromWindow() {
+        updateAggregatedVisibility(false)
+        super.onDetachedFromWindow()
+    }
+
+    private fun updateAggregatedVisibility(visible: Boolean) {
+        if (isAggregatedVisible == visible) return
+        isAggregatedVisible = visible
+        onAggregatedVisibilityChanged?.invoke(visible)
+    }
+
+    override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+        val desiredW = paddingLeft + contentWidth + paddingRight
+        val desiredH = paddingTop + contentHeight + paddingBottom
+        setMeasuredDimension(
+            resolveSize(desiredW, widthMeasureSpec),
+            resolveSize(desiredH, heightMeasureSpec),
+        )
+    }
+
+    override fun onDraw(canvas: Canvas) {
+        if (!showCpu && !showRam) return
+        val availH = height - paddingTop - paddingBottom
+        val topY = paddingTop + (availH - contentHeight) * 0.5f
+        val isRtl = layoutDirection == LAYOUT_DIRECTION_RTL
+
+        if (twoLineActive) {
+            val line1Y = topY + baselineOffset
+            val line2Y = topY + lineHeight + lineSpacingPx + baselineOffset
+            if (!isRtl) {
+                val startX = paddingLeft.toFloat()
+                drawSlotLtr(canvas, cpuLabelText, cpuValueText, startX, cpuLabelW, cpuValW, line1Y)
+                drawSlotLtr(canvas, ramLabelText, ramValueText, startX, ramLabelW, ramValW, line2Y)
+            } else {
+                val endX = (width - paddingRight).toFloat()
+                drawSlotRtl(canvas, cpuLabelText, cpuValueText, endX, cpuLabelW, cpuValW, line1Y)
+                drawSlotRtl(canvas, ramLabelText, ramValueText, endX, ramLabelW, ramValW, line2Y)
+            }
+            return
+        }
+
+        val lineY = topY + baselineOffset
+        if (!isRtl) {
+            var cursorX = paddingLeft.toFloat()
+            if (showCpu) {
+                drawSlotLtr(canvas, cpuLabelText, cpuValueText, cursorX, cpuLabelW, cpuValW, lineY)
+                cursorX += cpuLabelW + valueGapPx + cpuValW + itemGapPx
+            }
+            if (showRam) {
+                drawSlotLtr(canvas, ramLabelText, ramValueText, cursorX, ramLabelW, ramValW, lineY)
+            }
+        } else {
+            var cursorX = (width - paddingRight).toFloat()
+            if (showCpu) {
+                drawSlotRtl(canvas, cpuLabelText, cpuValueText, cursorX, cpuLabelW, cpuValW, lineY)
+                cursorX -= cpuLabelW + valueGapPx + cpuValW + itemGapPx
+            }
+            if (showRam) {
+                drawSlotRtl(canvas, ramLabelText, ramValueText, cursorX, ramLabelW, ramValW, lineY)
+            }
         }
     }
 
-    private fun setFixedWidth(textView: TextView, widthPx: Int) {
-        val lp = textView.layoutParams as LayoutParams
-        if (lp.width != widthPx) {
-            lp.width = widthPx
-            textView.layoutParams = lp
+    private fun drawSlotLtr(
+        canvas: Canvas,
+        label: String?,
+        value: String?,
+        slotLeftX: Float,
+        labelWidth: Int,
+        valWidth: Int,
+        baselineY: Float,
+    ) {
+        if (label != null) {
+            textPaint.textAlign = Paint.Align.LEFT
+            canvas.drawText(label, slotLeftX, baselineY, textPaint)
+        }
+        if (value != null) {
+            textPaint.textAlign = Paint.Align.RIGHT
+            canvas.drawText(value, slotLeftX + labelWidth + valueGapPx + valWidth, baselineY, textPaint)
         }
     }
 
-    private fun measureTextWidth(textView: TextView, text: String): Int {
-        return ceil(textView.paint.measureText(text)).toInt() + 2
+    private fun drawSlotRtl(
+        canvas: Canvas,
+        label: String?,
+        value: String?,
+        slotRightX: Float,
+        labelWidth: Int,
+        valWidth: Int,
+        baselineY: Float,
+    ) {
+        if (label != null) {
+            textPaint.textAlign = Paint.Align.RIGHT
+            canvas.drawText(label, slotRightX, baselineY, textPaint)
+        }
+        if (value != null) {
+            textPaint.textAlign = Paint.Align.LEFT
+            canvas.drawText(value, slotRightX - labelWidth - valueGapPx - valWidth, baselineY, textPaint)
+        }
+    }
+
+    private fun measureTextWidth(text: String): Int {
+        return ceil(textPaint.measureText(text)).toInt() + 2
     }
 
     private fun dpToPx(dp: Float): Int {

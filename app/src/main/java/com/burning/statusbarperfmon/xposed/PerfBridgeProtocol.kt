@@ -9,6 +9,9 @@ object PerfBridgeProtocol {
     // Custom Binder transaction code ('S''B''P''M') routed through StatusBarManagerService.onTransact
     const val TRANSACTION_GET_PERF = 0x5342504D
     const val INTERFACE_DESCRIPTOR = "com.burning.statusbarperfmon.IPerfService"
+    const val FLAG_READ_CPU = 1 shl 0
+    const val FLAG_READ_RAM = 1 shl 1
+    const val FLAG_READ_ALL = FLAG_READ_CPU or FLAG_READ_RAM
 
     const val ACTION_CONFIG_CHANGED = "com.burning.statusbarperfmon.ACTION_CONFIG_CHANGED"
     const val ACTION_QUERY_STATUS = "com.burning.statusbarperfmon.ACTION_QUERY_STATUS"

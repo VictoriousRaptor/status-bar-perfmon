@@ -55,14 +55,27 @@ object SystemServerHook {
                 val data = chain.getArg(1) as? Parcel ?: return@intercept chain.proceed()
                 val reply = chain.getArg(2) as? Parcel
 
+                val dataPos = data.dataPosition()
                 try {
                     data.enforceInterface(PerfBridgeProtocol.INTERFACE_DESCRIPTOR)
                 } catch (_: Throwable) {
+                    data.setDataPosition(dataPos)
                     return@intercept chain.proceed()
                 }
 
                 try {
-                    val snapshot = sampler.readSnapshotFromProc(ProcStatSampler.SOURCE_BINDER)
+                    val flags = if (data.dataAvail() >= 4) {
+                        data.readInt()
+                    } else {
+                        PerfBridgeProtocol.FLAG_READ_ALL
+                    }
+                    val readCpu = (flags and PerfBridgeProtocol.FLAG_READ_CPU) != 0
+                    val readRam = (flags and PerfBridgeProtocol.FLAG_READ_RAM) != 0
+                    val snapshot = sampler.readSnapshotFromProc(
+                        source = ProcStatSampler.SOURCE_BINDER,
+                        readCpu = readCpu,
+                        readRam = readRam,
+                    )
                     reply?.apply {
                         writeNoException()
                         writeInt(snapshot.cpuPercent)

@@ -15,8 +15,12 @@ object PrefsStore {
     @Volatile
     private var boundService: XposedService? = null
 
+    @Volatile
+    private var lastSavedConfig: PerfMonConfig? = null
+
     fun setXposedService(context: Context, service: XposedService?) {
         boundService = service
+        lastSavedConfig = null
         if (service != null) {
             try {
                 val remote = service.getRemotePreferences(PerfBridgeProtocol.PREFS_NAME)
@@ -47,6 +51,8 @@ object PrefsStore {
 
     fun save(context: Context, config: PerfMonConfig) {
         val sanitized = config.sanitized()
+        if (sanitized == lastSavedConfig) return
+        lastSavedConfig = sanitized
         writeConfig(getLocalPrefs(context), sanitized)
         val service = boundService
         if (service != null) {

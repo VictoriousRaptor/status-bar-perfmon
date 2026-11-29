@@ -34,6 +34,7 @@ import com.google.android.material.materialswitch.MaterialSwitch
 import com.google.android.material.slider.Slider
 import io.github.libxposed.service.XposedService
 import io.github.libxposed.service.XposedServiceHelper
+import java.lang.ref.WeakReference
 import java.util.Locale
 import java.util.concurrent.TimeUnit
 import kotlin.math.min
@@ -86,6 +87,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var previewLightView: PerfMonStatusView
 
     private var currentConfig: PerfMonConfig = PerfMonConfig()
+    private var lastSyncedConfig: PerfMonConfig? = null
     private var suppressUiEvents = false
     private var boundService: XposedService? = null
 
@@ -94,6 +96,15 @@ class MainActivity : AppCompatActivity() {
     private var sysUiAnchor = "unknown"
     private var sysUiAttachedCount = 0
     private val uiHandler = Handler(Looper.getMainLooper())
+    private val pendingSliderSyncRunnable = Runnable { flushConfigSync() }
+    private val callerToken: PendingIntent by lazy {
+        PendingIntent.getBroadcast(
+            applicationContext,
+            0,
+            Intent(),
+            PendingIntent.FLAG_IMMUTABLE,
+        )
+    }
     private var latestSnapshot: PerfSnapshot = PerfSnapshot(
         cpuPercent = 24,
         memTotalKb = 8 * 1024L * 1024L,
@@ -104,6 +115,7 @@ class MainActivity : AppCompatActivity() {
     private val statusReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
             if (intent?.action != PerfBridgeProtocol.ACTION_STATUS_REPLY) return
+            if (isFinishing || isDestroyed) return
             sysUiResponded = intent.getBooleanExtra(PerfBridgeProtocol.EXTRA_SYSTEMUI_HOOKED, false)
             sysUiSupportsRestart = intent.getBooleanExtra(PerfBridgeProtocol.EXTRA_SUPPORTS_RESTART, false)
             sysUiAnchor = intent.getStringExtra(PerfBridgeProtocol.EXTRA_POSITION_ANCHOR) ?: "unknown"
@@ -120,27 +132,52 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private val serviceListener = object : XposedServiceHelper.OnServiceListener {
+    private class WeakServiceListener(
+        activity: MainActivity,
+    ) : XposedServiceHelper.OnServiceListener {
+        private val activityRef = WeakReference(activity)
+
         override fun onServiceBind(service: XposedService) {
-            runOnUiThread {
-                boundService = service
-                PrefsStore.setXposedService(applicationContext, service)
-                currentConfig = PrefsStore.load(applicationContext)
-                bindConfigToViews(currentConfig)
-                updatePreview()
-                renderDiagnostics()
-                pingSystemUi()
+            val activity = activityRef.get() ?: return
+            if (activity.isFinishing || activity.isDestroyed) return
+            activity.runOnUiThread {
+                val target = activityRef.get() ?: return@runOnUiThread
+                if (target.isFinishing || target.isDestroyed) return@runOnUiThread
+                target.onXposedServiceBound(service)
             }
         }
 
         override fun onServiceDied(service: XposedService) {
-            runOnUiThread {
-                if (boundService === service) {
-                    boundService = null
-                    PrefsStore.setXposedService(applicationContext, null)
-                    renderDiagnostics()
-                }
+            val activity = activityRef.get() ?: return
+            if (activity.isFinishing || activity.isDestroyed) return
+            activity.runOnUiThread {
+                val target = activityRef.get() ?: return@runOnUiThread
+                if (target.isFinishing || target.isDestroyed) return@runOnUiThread
+                target.onXposedServiceDied(service)
             }
+        }
+    }
+
+    private val serviceListener: XposedServiceHelper.OnServiceListener by lazy {
+        WeakServiceListener(this)
+    }
+
+    private fun onXposedServiceBound(service: XposedService) {
+        boundService = service
+        PrefsStore.setXposedService(applicationContext, service)
+        currentConfig = PrefsStore.load(applicationContext)
+        lastSyncedConfig = currentConfig
+        bindConfigToViews(currentConfig)
+        updatePreview()
+        renderDiagnostics()
+        pingSystemUi()
+    }
+
+    private fun onXposedServiceDied(service: XposedService) {
+        if (boundService === service) {
+            boundService = null
+            PrefsStore.setXposedService(applicationContext, null)
+            renderDiagnostics()
         }
     }
 
@@ -154,6 +191,7 @@ class MainActivity : AppCompatActivity() {
         setupPreviewViews()
 
         currentConfig = PrefsStore.load(applicationContext)
+        lastSyncedConfig = currentConfig
         bindConfigToViews(currentConfig)
         setupListeners()
         updatePreview()
@@ -174,10 +212,17 @@ class MainActivity : AppCompatActivity() {
 
     override fun onStop() {
         super.onStop()
+        uiHandler.removeCallbacks(pendingSliderSyncRunnable)
+        flushConfigSync()
         try {
             unregisterReceiver(statusReceiver)
         } catch (_: IllegalArgumentException) {
         }
+    }
+
+    override fun onDestroy() {
+        super.onDestroy()
+        uiHandler.removeCallbacksAndMessages(null)
     }
 
     private fun bindViews() {
@@ -364,6 +409,7 @@ class MainActivity : AppCompatActivity() {
                     object : XposedService.OnScopeEventListener {
                         override fun onScopeRequestApproved(approved: MutableList<String>) {
                             runOnUiThread {
+                                if (isFinishing || isDestroyed) return@runOnUiThread
                                 Toast.makeText(
                                     this@MainActivity,
                                     "已授权作用域：$approved，重启系统或 SystemUI 后生效",
@@ -375,6 +421,7 @@ class MainActivity : AppCompatActivity() {
 
                         override fun onScopeRequestFailed(message: String) {
                             runOnUiThread {
+                                if (isFinishing || isDestroyed) return@runOnUiThread
                                 Toast.makeText(
                                     this@MainActivity,
                                     "作用域申请未通过：$message",
@@ -478,17 +525,33 @@ class MainActivity : AppCompatActivity() {
             applyUiChange(currentConfig.copy(fontStyle = font))
         }
 
-        sliderTextSize.addOnChangeListener { _, value, fromUser ->
-            if (!suppressUiEvents && fromUser) {
-                applyUiChange(currentConfig.copy(textSizeSp = value))
+        val sliderTouchListener = object : Slider.OnSliderTouchListener {
+            override fun onStartTrackingTouch(slider: Slider) = Unit
+
+            override fun onStopTrackingTouch(slider: Slider) {
+                if (suppressUiEvents) return
+                uiHandler.removeCallbacks(pendingSliderSyncRunnable)
+                flushConfigSync()
             }
         }
 
-        sliderLineSpacing.addOnChangeListener { _, value, fromUser ->
+        sliderTextSize.addOnChangeListener { _, value, fromUser ->
             if (!suppressUiEvents && fromUser) {
-                applyUiChange(currentConfig.copy(lineSpacingDp = value))
+                onSliderPreviewChanged(currentConfig.copy(textSizeSp = value)) {
+                    tvTextSizeValue.text = String.format(Locale.US, "文字大小：%.1f sp", it.textSizeSp)
+                }
             }
         }
+        sliderTextSize.addOnSliderTouchListener(sliderTouchListener)
+
+        sliderLineSpacing.addOnChangeListener { _, value, fromUser ->
+            if (!suppressUiEvents && fromUser) {
+                onSliderPreviewChanged(currentConfig.copy(lineSpacingDp = value)) {
+                    tvLineSpacingValue.text = String.format(Locale.US, "双行行距：%+.1f dp", it.lineSpacingDp)
+                }
+            }
+        }
+        sliderLineSpacing.addOnSliderTouchListener(sliderTouchListener)
 
         switchBold.setOnCheckedChangeListener { _, checked ->
             if (!suppressUiEvents) applyUiChange(currentConfig.copy(boldText = checked))
@@ -496,9 +559,12 @@ class MainActivity : AppCompatActivity() {
 
         sliderPadding.addOnChangeListener { _, value, fromUser ->
             if (!suppressUiEvents && fromUser) {
-                applyUiChange(currentConfig.copy(horizontalPaddingDp = value.roundToInt()))
+                onSliderPreviewChanged(currentConfig.copy(horizontalPaddingDp = value.roundToInt())) {
+                    tvPaddingValue.text = "左右边距：${it.horizontalPaddingDp} dp"
+                }
             }
         }
+        sliderPadding.addOnSliderTouchListener(sliderTouchListener)
 
         btnMatchSpeedStyle.setOnClickListener {
             applyUiChange(PerfMonConfig.matchNetworkSpeedPreset(currentConfig))
@@ -510,18 +576,39 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun onSliderPreviewChanged(
+        next: PerfMonConfig,
+        updateLabel: (PerfMonConfig) -> Unit,
+    ) {
+        val sanitized = next.sanitized()
+        currentConfig = sanitized
+        updateLabel(sanitized)
+        updatePreview()
+        uiHandler.removeCallbacks(pendingSliderSyncRunnable)
+        uiHandler.postDelayed(pendingSliderSyncRunnable, SLIDER_DEBOUNCE_MS)
+    }
+
+    private fun flushConfigSync() {
+        val config = currentConfig
+        if (config == lastSyncedConfig) return
+        lastSyncedConfig = config
+        PrefsStore.save(applicationContext, config)
+        broadcastConfig(config)
+    }
+
     private fun applyUiChange(next: PerfMonConfig) {
+        uiHandler.removeCallbacks(pendingSliderSyncRunnable)
         currentConfig = next.sanitized()
-        PrefsStore.save(applicationContext, currentConfig)
         bindConfigToViews(currentConfig)
         updatePreview()
-        broadcastConfig(currentConfig)
+        flushConfigSync()
     }
 
     private fun broadcastConfig(config: PerfMonConfig) {
         val intent = Intent(PerfBridgeProtocol.ACTION_CONFIG_CHANGED).apply {
             setPackage(PerfBridgeProtocol.SYSTEMUI_PACKAGE)
             putExtras(config.toBundle())
+            putExtra(PerfBridgeProtocol.EXTRA_CALLER_TOKEN, callerToken)
         }
         sendBroadcast(intent)
     }
@@ -529,6 +616,7 @@ class MainActivity : AppCompatActivity() {
     private fun pingSystemUi() {
         val intent = Intent(PerfBridgeProtocol.ACTION_QUERY_STATUS).apply {
             setPackage(PerfBridgeProtocol.SYSTEMUI_PACKAGE)
+            putExtra(PerfBridgeProtocol.EXTRA_CALLER_TOKEN, callerToken)
         }
         sendBroadcast(intent)
     }
@@ -546,15 +634,9 @@ class MainActivity : AppCompatActivity() {
 
     private fun executeRestartSystemUi() {
         if (sysUiSupportsRestart) {
-            val token = PendingIntent.getBroadcast(
-                this,
-                0,
-                Intent(),
-                PendingIntent.FLAG_IMMUTABLE,
-            )
             val intent = Intent(PerfBridgeProtocol.ACTION_RESTART_SYSTEMUI).apply {
                 setPackage(PerfBridgeProtocol.SYSTEMUI_PACKAGE)
-                putExtra(PerfBridgeProtocol.EXTRA_CALLER_TOKEN, token)
+                putExtra(PerfBridgeProtocol.EXTRA_CALLER_TOKEN, callerToken)
             }
             sendBroadcast(intent)
             uiHandler.postDelayed({ pingSystemUi() }, 1200L)
@@ -571,11 +653,15 @@ class MainActivity : AppCompatActivity() {
                     .redirectErrorStream(true)
                     .start()
                 val finished = proc.waitFor(5, TimeUnit.SECONDS)
+                if (!finished) {
+                    proc.destroyForcibly()
+                }
                 finished && proc.exitValue() == 0
             } catch (_: Throwable) {
                 false
             }
             runOnUiThread {
+                if (isFinishing || isDestroyed) return@runOnUiThread
                 if (succeeded) {
                     uiHandler.postDelayed({ pingSystemUi() }, 1500L)
                 } else {
@@ -668,5 +754,9 @@ class MainActivity : AppCompatActivity() {
             tvDiagMetrics.text = "实时采样：等待 SystemUI 连接"
             tvDiagMetrics.setTextColor(warnColor)
         }
+    }
+
+    private companion object {
+        const val SLIDER_DEBOUNCE_MS = 150L
     }
 }

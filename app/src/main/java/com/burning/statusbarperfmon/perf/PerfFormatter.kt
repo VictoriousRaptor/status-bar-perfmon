@@ -1,8 +1,8 @@
 package com.burning.statusbarperfmon.perf
 
 import com.burning.statusbarperfmon.model.PerfMonConfig
-import java.util.Locale
 import kotlin.math.roundToInt
+import kotlin.math.roundToLong
 
 data class FormattedMetrics(
     val topLine: String,
@@ -22,6 +22,7 @@ data class FormattedParts(
 object PerfFormatter {
 
     private const val KB_PER_GIB = 1024.0 * 1024.0
+    private val PERCENT_STRINGS: Array<String> = Array(101) { "$it%" }
 
     fun format(config: PerfMonConfig, snapshot: PerfSnapshot): FormattedMetrics {
         val parts = formatParts(config, snapshot)
@@ -93,7 +94,7 @@ object PerfFormatter {
         "${labelForRam(config)} ${formatRamValue(config, totalKb, availKb)}"
 
     fun formatCpuValue(cpuPercent: Int): String =
-        if (cpuPercent in 0..100) "${cpuPercent}%" else "--%"
+        if (cpuPercent in 0..100) PERCENT_STRINGS[cpuPercent] else "--%"
 
     fun formatRamValue(config: PerfMonConfig, totalKb: Long, availKb: Long): String {
         if (totalKb <= 0L) {
@@ -104,17 +105,34 @@ object PerfFormatter {
         return when (config.ramFormat) {
             PerfMonConfig.RamFormat.PERCENT -> {
                 val percent = ((usedKb * 100.0) / totalKb).roundToInt().coerceIn(0, 100)
-                "${percent}%"
+                PERCENT_STRINGS[percent]
             }
             PerfMonConfig.RamFormat.USED_TOTAL_GB -> {
-                val usedGb = usedKb / KB_PER_GIB
-                val totalGb = totalKb / KB_PER_GIB
-                String.format(Locale.US, "%.1f/%.1fG", usedGb, totalGb)
+                val usedTenths = formatTenthsGb(usedKb)
+                val totalTenths = formatTenthsGb(totalKb)
+                StringBuilder(12).apply {
+                    appendTenths(this, usedTenths)
+                    append('/')
+                    appendTenths(this, totalTenths)
+                    append('G')
+                }.toString()
             }
             PerfMonConfig.RamFormat.AVAILABLE_GB -> {
-                val availGb = clampedAvail / KB_PER_GIB
-                String.format(Locale.US, "%.1fG", availGb)
+                val availTenths = formatTenthsGb(clampedAvail)
+                StringBuilder(8).apply {
+                    appendTenths(this, availTenths)
+                    append('G')
+                }.toString()
             }
         }
+    }
+
+    private fun formatTenthsGb(kb: Long): Long =
+        ((kb * 10.0) / KB_PER_GIB).roundToLong().coerceAtLeast(0L)
+
+    private fun appendTenths(sb: StringBuilder, tenths: Long) {
+        sb.append(tenths / 10L)
+        sb.append('.')
+        sb.append(tenths % 10L)
     }
 }
